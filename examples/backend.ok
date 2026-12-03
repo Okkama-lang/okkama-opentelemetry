@@ -1,0 +1,75 @@
+module examples/backend;
+
+// The backend of the cross-service example: GET /notes/:id answers notes 1
+// to 3, 404 for others and fails for 13. Serves on PORT (9601) until SIGTERM,
+// then exports the spans it still holds. OTEL_EXPORTER_OTLP_ENDPOINT is the
+// collector (http://127.0.0.1:4318).
+
+import "pkg/opentelemetry/src/trace" take Tracer, Resource, Span;
+import "pkg/opentelemetry/src/otlp" take OtlpHttpExporter, BatchSpans;
+import "pkg/opentelemetry/src/http" take Traced, TracedEndpoint;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Get;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "web/exception" take Exception;
+import "http/message" take Responding;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// A failure of the store.
+//
+// - `disk`: the disk did not answer.
+enum StoreFailure is Error = (disk);
+
+// The notes, with a span for each lookup.
+object Notes does TracedEndpoint {
+    // The notes.
+    Notes();
+
+    // Note id, or 404, or a failure for 13.
+    async reply(request is WebRequest, span is Span) is Responding {
+        let id = request.path().int("id");
+        span.set("note.id", id);
+        let lookup = span.child("SELECT notes");
+        lookup.set("db.system.name", "sqlite");
+        lookup.end();
+        confirm id != 13 else throw StoreFailure.disk;
+        confirm id >= 1 && id <= 3 else throw Exception.status(404, "no note " + id.string());
+        TextReply("note " + id.string());
+    }
+}
+
+async main() is int {
+    let env = Environment();
+    let port = env.maybe("PORT").int() else 9601;
+    let collector = env.maybe("OTEL_EXPORTER_OTLP_ENDPOINT").text() else "http://127.0.0.1:4318";
+    let batch = BatchSpans(exporter: OtlpHttpExporter(endpoint: collector + "/v1/traces"));
+    let run is async () is void = batch.run;
+    let exporting = spawn run();
+    let tracer = Tracer(
+        resource: Resource(service: "notes-backend", version: "0.1.0"),
+        processor: batch
+    );
+    let routes = WebRoutes(
+        Get(
+            path: "/notes/:id",
+            endpoint: Traced(tracer: tracer, route: "/notes/:id", endpoint: Notes()).reply
+        )
+    );
+    Stdout().writeln("backend on 127.0.0.1:" + port.string());
+    await WebApplication(routes).listen(address: "127.0.0.1", port: port);
+    let delivered = await batch.shutdown(limit: Duration(seconds: 5.rat()));
+    exporting.cancel();
+    Stdout().writeln(
+        "backend delivered ",
+        delivered,
+        " at shutdown; dropped ",
+        batch.dropped(),
+        ", failed ",
+        batch.failed(),
+        (batch.last_failure() else "")
+    );
+    0;
+}

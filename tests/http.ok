@@ -1,0 +1,210 @@
+module suite/http;
+
+// A trace across two services over real HTTP on loopback: a frontend whose
+// endpoint calls a backend through TracedClient, both traced with Traced.
+
+import "src/trace" take Tracer, Resource, Span, RecordedSpans;
+import "src/http" take Traced, TracedEndpoint, TracedClient;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Get;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "web/exception" take Exception;
+import "web/testing" take WebTestClient;
+import "http/message" take Request, Responding;
+import "http/header" take Headers, Header;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "time/duration" take Duration;
+import "json" take Json;
+
+hidden enum Broken is Error = (disk);
+
+// The backend: one note, or a 404, or a failure.
+hidden object Notes does TracedEndpoint {
+    Notes();
+
+    async reply(request is WebRequest, span is Span) is Responding {
+        let id = request.path().int("id");
+        span.set("note.id", id);
+        confirm id != 13 else throw Broken.disk;
+        confirm id <= 3 else throw Exception.status(404, "no note");
+        TextReply("note " + id.string());
+    }
+}
+
+// The frontend: asks the backend and answers with what it said.
+hidden object Page does TracedEndpoint {
+    has backend is string;
+    has client is TracedClient;
+
+    Page(:backend, :client);
+
+    async reply(request is WebRequest, span is Span) is Responding {
+        let id = request.path().int("id");
+        let answer = await client.get(
+            url: backend + "/notes/" + id.string() + "?secret=1",
+            parent: span
+        );
+        TextReply(
+            text: "page: " + (await answer.text()),
+            status: StatusOf(code: answer::Head::code).status()
+        );
+    }
+}
+
+hidden object StatusOf {
+    has code is int;
+
+    StatusOf(:code);
+
+    status() is std.http.status.Status {
+        std.http.status.StatusCode(code).status();
+    }
+}
+
+hidden object Attributes {
+    has span is Json;
+
+    Attributes(:span);
+
+    text(key is string) is string {
+        let found = span.list("attributes").find() -> item {
+            item.text("key") == key;
+        };
+        match found {
+            case Maybe.some(item): item.get("value").string();
+            case Maybe.none: "";
+        };
+    }
+
+    keys() is @string {
+        span.list("attributes").map() -> item {
+            item.text("key");
+        };
+    }
+}
+
+async test "one trace across two services, with traceparent on the wire" {
+    let front_spans = RecordedSpans();
+    let back_spans = RecordedSpans();
+    let back_tracer = Tracer(resource: Resource(service: "notes"), processor: back_spans);
+    let front_tracer = Tracer(resource: Resource(service: "pages"), processor: front_spans);
+    let backend = (await WebApplication(WebRoutes(
+        Get(
+            path: "/notes/:id",
+            endpoint: Traced(tracer: back_tracer, route: "/notes/:id", endpoint: Notes()).reply
+        )
+    )).server("127.0.0.1", 0)).started();
+    let base = "http://127.0.0.1:" + backend::Local::port.string();
+    let client = TracedClient(client: HttpClient(endpoints: LoopbackEndpoints()));
+    let frontend = WebTestClient(WebRoutes(
+        Get(
+            path: "/pages/:id",
+            endpoint: Traced(
+                tracer: front_tracer,
+                route: "/pages/:id",
+                endpoint: Page(backend: base, client: client)
+            ).reply
+        )
+    ));
+    let incoming = Headers(
+        Header(
+            name: "traceparent",
+            value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        )
+    );
+    let page = await frontend.get(target: "/pages/2", headers: incoming);
+    test.is(page::Head::code, 200);
+    test.is(await page.text(), "page: note 2");
+    let missing = await frontend.get("/pages/7");
+    test.is(missing::Head::code, 404);
+    await backend.drain(limit: Duration(seconds: 5.rat()));
+
+    let front = front_spans.json();
+    let back = back_spans.json();
+    test.is(front.size(), 4);
+    test.is(back.size(), 2);
+    // front: client span (ends first), then server span, per request.
+    let call = front[0];
+    let server = front[1];
+    let handled = back[0];
+    test.is(server.text("traceId"), "4bf92f3577b34da6a3ce929d0e0e4736");
+    test.is(server.text("parentSpanId"), "00f067aa0ba902b7");
+    test.is(server.text("name"), "GET /pages/:id");
+    test.is(call.text("name"), "GET");
+    test.is(call.text("parentSpanId"), server.text("spanId"));
+    test.is(handled.text("traceId"), "4bf92f3577b34da6a3ce929d0e0e4736");
+    test.is(handled.text("parentSpanId"), call.text("spanId"));
+    test.is(handled.text("name"), "GET /notes/:id");
+    test.is(Attributes(span: handled).text("http.route"), "{\"stringValue\":\"/notes/:id\"}");
+    test.is(Attributes(span: handled).text("note.id"), "{\"intValue\":\"2\"}");
+    test.is(Attributes(span: call).text("server.address"), "{\"stringValue\":\"127.0.0.1\"}");
+    test.is(Attributes(span: call).text("http.response.status_code"), "{\"intValue\":\"200\"}");
+    // Nothing unbounded or sensitive by default: no URL, query or address.
+    test.is(
+        Attributes(span: call).keys(),
+        [
+            "http.request.method",
+            "http.response.status_code",
+            "server.address",
+            "server.port",
+            "url.scheme"
+        ]
+    );
+    test.is(
+        Attributes(span: handled).keys(),
+        ["http.request.method", "http.response.status_code", "http.route", "note.id", "url.scheme"]
+    );
+    test.ok(!call.string().contains("secret"));
+
+    // The second request started its own trace; its 404 is an error for the
+    // client span and not for the server spans.
+    let lost_call = front[2];
+    let lost_server = front[3];
+    test.isnt(lost_server.text("traceId"), "4bf92f3577b34da6a3ce929d0e0e4736");
+    test.is(lost_server.maybe("parentSpanId").text(), Maybe<string>.none);
+    test.is(lost_call.get("status").string(), "{\"code\":2,\"message\":\"HTTP 404\"}");
+    test.is(back[1].get("status").string(), "{\"code\":0}");
+    test.is(Attributes(span: back[1]).text("http.response.status_code"), "{\"intValue\":\"404\"}");
+}
+
+async test "a failing endpoint is a 500 error span" {
+    let spans = RecordedSpans();
+    let tracer = Tracer(resource: Resource(service: "notes"), processor: spans);
+    let site = WebTestClient(WebRoutes(
+        Get(
+            path: "/notes/:id",
+            endpoint: Traced(tracer: tracer, route: "/notes/:id", endpoint: Notes()).reply
+        )
+    ));
+    let failed = try {
+        (await site.get("/notes/13"))::Head::code;
+    }
+    catch e is Broken {
+        500;
+    };
+    test.is(failed, 500);
+    let span = spans.json()[0];
+    test.is(span.get("status").string(), "{\"code\":2,\"message\":\"Broken.disk\"}");
+    test.is(Attributes(span: span).text("http.response.status_code"), "{\"intValue\":\"500\"}");
+    test.is(Attributes(span: span).text("error.type"), "{\"stringValue\":\"Broken.disk\"}");
+    test.is(span.list("events")[0].text("name"), "exception");
+}
+
+async test "an unknown method is _OTHER" {
+    let spans = RecordedSpans();
+    let tracer = Tracer(resource: Resource(service: "notes"), processor: spans);
+    let site = WebTestClient(WebRoutes(
+        std.web.routing.Any(
+            path: "/notes/:id",
+            endpoint: Traced(tracer: tracer, route: "/notes/:id", endpoint: Notes()).reply
+        )
+    ));
+    await site.response(
+        Request(url: "http://127.0.0.1/notes/1", method: std.http.method.Method.other("PURGE"))
+    );
+    let span = spans.json()[0];
+    test.is(span.text("name"), "HTTP /notes/:id");
+    test.is(Attributes(span: span).text("http.request.method"), "{\"stringValue\":\"_OTHER\"}");
+}

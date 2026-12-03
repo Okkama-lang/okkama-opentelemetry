@@ -1,0 +1,818 @@
+module opentelemetry/trace;
+
+import "async/atomic" take Atomic;
+import "time/clock" take Timing, SystemClock;
+import "random/source" take Randomizing, SecureRandom;
+import "encoding/hex" take HexEncoded;
+import "json" take Json, JsonField;
+
+// OpenTelemetry tracing in pure Okkama: spans with attributes, events and a
+// status, W3C trace context, and finished spans in the OTLP JSON shape.
+//
+//     let tracer = Tracer(resource: Resource(service: "checkout"), processor: batch);
+//     let span = tracer.span("charge card");
+//     span.set("payment.method", "card");
+//     let child = span.child("call bank", SpanKind.client);
+//     child.end();
+//     span.end();
+//
+// Context is never implicit: a span reaches a callee, a task or another
+// service because it is passed on, as a Span, as its SpanContext or as a
+// `traceparent` header. A span that goes out of scope without end() ends
+// then; ending twice changes nothing.
+
+// The version this package reports as telemetry.sdk.version.
+const SDK_VERSION = "0.1.0";
+
+// What a span stands for, as OTLP numbers it.
+//
+// - `internal`: work inside one service.
+// - `server`: the answer to a remote call.
+// - `client`: a remote call.
+// - `producer`: a message sent for later.
+// - `consumer`: a message taken in.
+enum SpanKind = (internal, server, client, producer, consumer);
+
+// A trace or span identifier that is not what W3C trace context allows.
+//
+// - `trace_id`: not 32 lowercase hex digits, or all zero.
+// - `span_id`: not 16 lowercase hex digits, or all zero.
+// - `limits`: a limit below zero, or a value length below one.
+enum InvalidTrace is Error = (
+    trace_id(text is string),
+    span_id(text is string),
+    limits(reason is string)
+);
+
+// A value of a span attribute: a string, an integer, a float or a boolean.
+//
+// - `text`: a string, cut to the span limits' value length.
+// - `whole`: an integer; one outside 64 bits is written as text.
+// - `number`: a float.
+// - `flag`: a boolean.
+enum AttributeValue = (
+    text(value is string),
+    whole(value is int),
+    number(value is float),
+    flag(value is bool)
+);
+
+// The identity of a span as W3C trace context carries it between services:
+// trace id, span id, whether it is sampled, and the vendor `tracestate`.
+object SpanContext {
+    has trace_id, span_id is string;
+    has sampled is bool;
+    has state is string;
+
+    // A context of trace_id (32 hex digits) and span_id (16); InvalidTrace
+    // for anything else or all zeros.
+    SpanContext(
+        trace_id is string,
+        span_id is string,
+        sampled is bool = true,
+        state is string = ""
+    ) {
+        confirm Hex(text: trace_id).identifier(32) else throw InvalidTrace.trace_id(trace_id);
+        confirm Hex(text: span_id).identifier(16) else throw InvalidTrace.span_id(span_id);
+        self.trace_id = trace_id;
+        self.span_id = span_id;
+        self.sampled = sampled;
+        self.state = state;
+    }
+
+    // The `traceparent` header: `00-<trace id>-<span id>-<flags>`.
+    traceparent() is string {
+        "00-" + trace_id + "-" + span_id + "-" + (if sampled: "01" else: "00");
+    }
+
+    // The `tracestate` header, when there is one to pass on.
+    tracestate() is Maybe<string> {
+        if state == "": Maybe<string>.none else: Maybe.some(state);
+    }
+
+    // Whether spans of this context are recorded and exported.
+    recorded() is bool {
+        sampled;
+    }
+
+    // A context of the same trace for span_id.
+    descendant(span_id is string) is SpanContext {
+        SpanContext(trace_id: trace_id, span_id: span_id, sampled: sampled, state: state);
+    }
+
+    // The trace id, hex: the key a tracing backend finds the trace by.
+    trace() is string {
+        trace_id;
+    }
+
+    // The span id, hex.
+    span() is string {
+        span_id;
+    }
+
+    test "a context writes its traceparent" {
+        let context = SpanContext(
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id: "00f067aa0ba902b7"
+        );
+        test.is(context.traceparent(), "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        test.is(context.tracestate(), Maybe<string>.none);
+        test.is(
+            test.throws(InvalidTrace) {
+                SpanContext(
+                    trace_id: "00000000000000000000000000000000",
+                    span_id: "00f067aa0ba902b7"
+                );
+            },
+            InvalidTrace.trace_id("00000000000000000000000000000000")
+        );
+        test.is(
+            test.throws(InvalidTrace) {
+                SpanContext(
+                    trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+                    span_id: "00F067AA0BA902B7"
+                );
+            },
+            InvalidTrace.span_id("00F067AA0BA902B7")
+        );
+    }
+}
+
+// W3C trace context read from the `traceparent` and `tracestate` headers of
+// an incoming request. A header that is absent or malformed gives no context,
+// as the recommendation asks: the request starts a new trace.
+object Traceparent {
+    has header, state is string;
+
+    // The headers' values; "" when absent.
+    Traceparent(header is string, state is string = "") {
+        self.header = header.trim();
+        self.state = state.trim();
+    }
+
+    // The caller's context, or none.
+    context() is Maybe<SpanContext> {
+        let parts = header.split("-");
+        let fits = parts.size() >= 4
+            && parts[0].length() == 2
+            && Hex(text: parts[0]).digits()
+            && parts[0] != "ff"
+            && (parts[0] != "00" || parts.size() == 4)
+            && parts[3].length() == 2
+            && Hex(text: parts[3]).digits()
+            && Hex(text: parts[1]).identifier(32)
+            && Hex(text: parts[2]).identifier(16);
+        if !fits {
+            return Maybe<SpanContext>.none;
+        }
+        let sampled = Hex(text: parts[3]).byte() % 2 == 1;
+        // A tracestate longer than the recommendation's 512 characters is dropped.
+        let kept = if state.length() <= 512: state else: "";
+        Maybe.some(
+            SpanContext(trace_id: parts[1], span_id: parts[2], sampled: sampled, state: kept)
+        );
+    }
+
+    test "valid and invalid traceparent headers" {
+        let good = Traceparent(
+            header: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            state: "a=1"
+        ).context();
+        test.is(
+            good,
+            Maybe.some(
+                SpanContext(
+                    trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+                    span_id: "00f067aa0ba902b7",
+                    sampled: true,
+                    state: "a=1"
+                )
+            )
+        );
+        let unsampled = Traceparent(
+            header: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        ).context();
+        test.is(
+            (unsampled else SpanContext(trace_id: "1".repeat(32), span_id: "1".repeat(16)))
+                .recorded(),
+            false
+        );
+        let future = Traceparent(
+            header: "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-later"
+        ).context();
+        test.ok(future != Maybe<SpanContext>.none);
+        for [
+            "",
+            "garbage",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1"
+        ] -> header {
+            test.is(Traceparent(header: header).context(), Maybe<SpanContext>.none);
+        }
+    }
+}
+
+// The service that produces spans, as the OTLP resource: `service.name`, an
+// optional `service.version` and further attributes, with the SDK's own.
+object Resource {
+    has service, version is string;
+    has attributes is %string:string;
+
+    // The resource of service, at version, with attributes.
+    Resource(service is string, version is string = "", attributes is %string:string = [:]) {
+        self.service = service;
+        self.version = version;
+        self.attributes = attributes;
+    }
+
+    // The resource as OTLP JSON.
+    json() is Json {
+        let named = ["service.name": service] + (if version == "": self.no_attributes() else: [
+            "service.version": version
+        ]);
+        let all = attributes + named + [
+            "telemetry.sdk.language": "okkama",
+            "telemetry.sdk.name": "okkama-opentelemetry",
+            "telemetry.sdk.version": SDK_VERSION
+        ];
+        Json(
+            JsonField(
+                "attributes",
+                Json(items: all.map() -> key, value {
+                    Attribute(key: key, value: AttributeValue.text(value)).json();
+                })
+            )
+        );
+    }
+
+    hidden no_attributes() is %string:string {
+        [:];
+    }
+}
+
+// How much one span keeps. Beyond the counts, attributes and events are
+// dropped and counted; string values are cut to value_length characters.
+object SpanLimits {
+    has attributes, events, value_length is int;
+
+    // 128 attributes, 128 events and values of 1024 characters unless told.
+    SpanLimits(attributes is int = 128, events is int = 128, value_length is int = 1024) {
+        confirm attributes >= 0 && events >= 0
+            else throw InvalidTrace.limits("counts must not be negative");
+        confirm value_length >= 1
+            else throw InvalidTrace.limits("value_length must be at least one");
+        self.attributes = attributes;
+        self.events = events;
+        self.value_length = value_length;
+    }
+
+    // Whether a span with count attributes may take a new one.
+    attribute_room(count is int) is bool {
+        count < attributes;
+    }
+
+    // Whether a span with count events may take another.
+    event_room(count is int) is bool {
+        count < events;
+    }
+
+    // value, cut to the value length.
+    cut(value is AttributeValue) is AttributeValue {
+        match value {
+            case AttributeValue.text(text): AttributeValue.text(
+                if text.length() <= value_length: text else: text.slice(0, value_length)
+            );
+            case _: value;
+        };
+    }
+}
+
+// Where finished spans go: a batch exporter, or RecordedSpans in tests.
+role SpanProcessing {
+    // Takes a finished span; never waits.
+    finished(span is FinishedSpan) is void;
+}
+
+// Makes spans for one resource and instrumentation scope, and hands the
+// finished ones to a processor.
+object Tracer {
+    has resource is Resource;
+    has processor is SpanProcessing;
+    has scope is string;
+    has clock is Timing;
+    has random is Randomizing;
+    has limits is SpanLimits;
+
+    // A tracer of resource whose finished spans go to processor; scope names
+    // the instrumentation, clock times the spans and random makes the ids.
+    Tracer(
+        resource is Resource,
+        processor is SpanProcessing,
+        scope is string = "okkama-opentelemetry",
+        clock is Timing = SystemClock(),
+        random is Randomizing = SecureRandom(),
+        limits is SpanLimits = SpanLimits()
+    ) {
+        self.resource = resource;
+        self.processor = processor;
+        self.scope = scope;
+        self.clock = clock;
+        self.random = random;
+        self.limits = limits;
+    }
+
+    // A span that starts a new trace.
+    span(name is string, kind is SpanKind = SpanKind.internal) is Span {
+        let context = SpanContext(trace_id: self.identifier(16), span_id: self.identifier(8));
+        Span(tracer: self, context: context, parent: "", name: name, kind: kind);
+    }
+
+    // A span continuing parent, a context that came from elsewhere: a
+    // request's traceparent, another task. An unsampled parent makes a span
+    // that records nothing.
+    continued(name is string, parent is SpanContext, kind is SpanKind = SpanKind.internal) is Span {
+        Span(
+            tracer: self,
+            context: parent.descendant(self.identifier(8)),
+            parent: parent.span(),
+            name: name,
+            kind: kind
+        );
+    }
+
+    // Unix time now, in nanoseconds.
+    now() is int {
+        clock.instant().unix_duration().nanoseconds();
+    }
+
+    // value within the tracer's limits.
+    cut(value is AttributeValue) is AttributeValue {
+        limits.cut(value);
+    }
+
+    // Whether count attributes leave room for one more.
+    attribute_room(count is int) is bool {
+        limits.attribute_room(count);
+    }
+
+    // Whether count events leave room for one more.
+    event_room(count is int) is bool {
+        limits.event_room(count);
+    }
+
+    // Hands span to the processor.
+    finished(span is FinishedSpan) is void {
+        processor.finished(span);
+    }
+
+    // The resource and scope of the spans, as OTLP groups them.
+    origin() is SpanOrigin {
+        SpanOrigin(resource: resource, scope: scope);
+    }
+
+    hidden identifier(size is int) is string {
+        let text = HexEncoded(random.bytes(size)).string();
+        if text == "0".repeat(size * 2): self.identifier(size) else: text;
+    }
+}
+
+// The resource and the instrumentation scope of a span.
+object SpanOrigin {
+    has resource is Resource;
+    has scope is string;
+
+    // The origin of spans of resource made under scope.
+    SpanOrigin(:resource, :scope);
+
+    // The text OTLP groups spans by.
+    key() is string {
+        resource.json().string() + "\u{0}" + scope;
+    }
+
+    // The OTLP resource.
+    resource_json() is Json {
+        resource.json();
+    }
+
+    // The OTLP instrumentation scope.
+    scope_json() is Json {
+        Json(JsonField("name", scope), JsonField("version", SDK_VERSION));
+    }
+}
+
+// A unit of work being timed: its name, kind, attributes, events and status.
+// Many tasks may record into one span; end() hands it over once.
+object Span {
+    has tracer is Tracer;
+    has context is SpanContext;
+    has parent is string;
+    has name is string;
+    has kind is SpanKind;
+    has start is int;
+    has state is Atomic<SpanState>;
+
+    // A span of tracer; Tracer.span, Tracer.continued and Span.child make
+    // them.
+    Span(
+        tracer is Tracer,
+        context is SpanContext,
+        parent is string,
+        name is string,
+        kind is SpanKind
+    ) {
+        self.tracer = tracer;
+        self.context = context;
+        self.parent = parent;
+        self.name = name;
+        self.kind = kind;
+        self.start = tracer.now();
+        self.state = Atomic(SpanState());
+    }
+
+    // A span inside this one, of the same trace.
+    child(name is string, kind is SpanKind = SpanKind.internal) is Span {
+        tracer.continued(name, context, kind);
+    }
+
+    // The context to pass on: to a task, or as a traceparent header.
+    context() is SpanContext {
+        context;
+    }
+
+    // Sets the attribute key to a string.
+    set(key is string, value is string) is void {
+        self.attributed(key, AttributeValue.text(value));
+    }
+
+    // Sets the attribute key to an integer.
+    set(key is string, value is int) is void {
+        self.attributed(key, AttributeValue.whole(value));
+    }
+
+    // Sets the attribute key to a float.
+    set(key is string, value is float) is void {
+        self.attributed(key, AttributeValue.number(value));
+    }
+
+    // Sets the attribute key to a boolean.
+    set(key is string, value is bool) is void {
+        self.attributed(key, AttributeValue.flag(value));
+    }
+
+    // Records that name happened now.
+    event(name is string) is void {
+        self.happened(name, [:]);
+    }
+
+    // Records that name happened now, with attributes.
+    event(name is string, attributes is %string:string) is void {
+        self.happened(name, attributes);
+    }
+
+    // Marks the span failed, with description.
+    failed(description is string) is void {
+        let now = state.value();
+        state.replace(now.status(SpanStatus.error(description)));
+    }
+
+    // Marks the span failed by error, and records it as an `exception`
+    // event with the error's text.
+    failed(error is Error) is void {
+        self.happened("exception", ["exception.message": error.text()]);
+        self.failed(error.text());
+    }
+
+    // Marks the span as succeeded; spans are left unset unless told.
+    succeeded() is void {
+        let now = state.value();
+        state.replace(now.status(SpanStatus.ok));
+    }
+
+    // Ends the span now and hands it to the processor; a second call, or
+    // the end of its scope after this, changes nothing.
+    end() is void {
+        let now = state.value();
+        if now.open() {
+            state.replace(now.closed());
+            if context.recorded() {
+                tracer.finished(
+                    FinishedSpan(
+                        origin: tracer.origin(),
+                        context: context,
+                        parent: parent,
+                        name: name,
+                        kind: kind,
+                        start: start,
+                        end: tracer.now(),
+                        state: now
+                    )
+                );
+            }
+        }
+    }
+
+    destroy {
+        self.end();
+    }
+
+    hidden attributed(key is string, value is AttributeValue) is void {
+        let now = state.value();
+        if now.has(key) || tracer.attribute_room(now.attribute_count()) {
+            state.replace(now.attributed(key, tracer.cut(value)));
+        }
+        else {
+            state.replace(now.attribute_dropped());
+        }
+    }
+
+    hidden happened(name is string, attributes is %string:string) is void {
+        let now = state.value();
+        if tracer.event_room(now.event_count()) {
+            let values = attributes.map() -> key, value {
+                tracer.cut(AttributeValue.text(value));
+            };
+            let keys = attributes.keys();
+            let typed is %string:AttributeValue = [:];
+            let kept = (0..keys.size()).reduce(typed) -> all, i {
+                all + [keys[i]: values[i]];
+            };
+            state.replace(
+                now.happened(SpanEvent(name: name, time: tracer.now(), attributes: kept))
+            );
+        }
+        else {
+            state.replace(now.event_dropped());
+        }
+    }
+}
+
+// How a span ended, as OTLP has it.
+//
+// - `unset`: nobody said.
+// - `ok`: the work succeeded, explicitly.
+// - `error`: the work failed, with a description.
+enum SpanStatus = (unset, ok, error(description is string));
+
+// Something that happened during a span.
+object SpanEvent {
+    has name is string;
+    has time is int;
+    has attributes is %string:AttributeValue;
+
+    // An event called name at time (Unix nanoseconds) with attributes.
+    SpanEvent(:name, :time, :attributes);
+
+    // The event as OTLP JSON.
+    json() is Json {
+        Json(
+            JsonField("timeUnixNano", time.string()),
+            JsonField("name", name),
+            JsonField(
+                "attributes",
+                Json(items: attributes.map() -> key, value {
+                    Attribute(key: key, value: value).json();
+                })
+            )
+        );
+    }
+}
+
+// What a span recorded so far.
+object SpanState {
+    has attributes is %string:AttributeValue;
+    has dropped_attributes is int;
+    has events is @SpanEvent;
+    has dropped_events is int;
+    has outcome is SpanStatus;
+    has ended is bool;
+
+    // A span state with nothing recorded.
+    SpanState() {
+        self.attributes = [:];
+        self.dropped_attributes = 0;
+        self.events = [];
+        self.dropped_events = 0;
+        self.outcome = SpanStatus.unset;
+        self.ended = false;
+    }
+
+    // Whether the span has the attribute key.
+    has(key is string) is bool {
+        attributes.has(key);
+    }
+
+    // How many attributes it has.
+    attribute_count() is int {
+        attributes.size();
+    }
+
+    // How many events it has.
+    event_count() is int {
+        events.size();
+    }
+
+    // Whether the span has not ended.
+    open() is bool {
+        !ended;
+    }
+
+    // The state with key set to value.
+    attributed(key is string, value is AttributeValue) is ^SpanState {
+        ^attributes = attributes + [key: value];
+    }
+
+    // The state with one more attribute dropped.
+    attribute_dropped() is ^SpanState {
+        ^dropped_attributes = dropped_attributes + 1;
+    }
+
+    // The state with event added.
+    happened(event is SpanEvent) is ^SpanState {
+        ^events = events + [event];
+    }
+
+    // The state with one more event dropped.
+    event_dropped() is ^SpanState {
+        ^dropped_events = dropped_events + 1;
+    }
+
+    // The state with status.
+    status(status is SpanStatus) is ^SpanState {
+        ^outcome = status;
+    }
+
+    // The state of an ended span.
+    closed() is ^SpanState {
+        ^ended = true;
+    }
+
+    // The attributes, events and status as OTLP JSON fields.
+    fields() is @JsonField {
+        let status = match outcome {
+            case SpanStatus.unset: Json(JsonField("code", 0));
+            case SpanStatus.ok: Json(JsonField("code", 1));
+            case SpanStatus.error(description): Json(
+                JsonField("code", 2),
+                JsonField("message", description)
+            );
+        };
+        [
+            JsonField(
+                "attributes",
+                Json(items: attributes.map() -> key, value {
+                    Attribute(key: key, value: value).json();
+                })
+            ),
+            JsonField("droppedAttributesCount", dropped_attributes),
+            JsonField(
+                "events",
+                Json(items: events.map() -> event {
+                    event.json();
+                })
+            ),
+            JsonField("droppedEventsCount", dropped_events),
+            JsonField("status", status)
+        ];
+    }
+}
+
+// A span that has ended, ready to export.
+object FinishedSpan {
+    has origin is SpanOrigin;
+    has context is SpanContext;
+    has parent is string;
+    has name is string;
+    has kind is SpanKind;
+    has start, end is int;
+    has state is SpanState;
+
+    // A span of origin and context, child of parent ("" for a root), timed
+    // from start to end (Unix nanoseconds); Span.end makes them.
+    FinishedSpan(:origin, :context, :parent, :name, :kind, :start, :end, :state);
+
+    // The resource and scope it belongs to.
+    origin() is SpanOrigin {
+        origin;
+    }
+
+    // The span as OTLP JSON.
+    json() is Json {
+        let kind_number = match kind {
+            case SpanKind.internal: 1;
+            case SpanKind.server: 2;
+            case SpanKind.client: 3;
+            case SpanKind.producer: 4;
+            case SpanKind.consumer: 5;
+        };
+        let ids = [JsonField("traceId", context.trace()), JsonField("spanId", context.span())];
+        let lineage = if parent == "": self.no_fields() else: [JsonField("parentSpanId", parent)];
+        let state_field = match context.tracestate() {
+            case Maybe.some(text): [JsonField("traceState", text)];
+            case Maybe.none: self.no_fields();
+        };
+        Json(
+            fields: ids + lineage + state_field + [
+                JsonField("name", name),
+                JsonField("kind", kind_number),
+                JsonField("startTimeUnixNano", start.string()),
+                JsonField("endTimeUnixNano", end.string())
+            ] + state.fields()
+        );
+    }
+
+    hidden no_fields() is @JsonField {
+        [];
+    }
+}
+
+// Finished spans kept in memory, for tests and for programs that look at
+// their own traces.
+object RecordedSpans does SpanProcessing {
+    has spans is Atomic<@FinishedSpan>;
+
+    // An empty record.
+    RecordedSpans() {
+        self.spans = Atomic([]);
+    }
+
+    // Keeps span.
+    finished(span is FinishedSpan) is void {
+        spans.replace(spans.value() + [span]);
+    }
+
+    // The spans in the order they ended, as OTLP JSON.
+    json() is @Json {
+        spans.value().map() -> span {
+            span.json();
+        };
+    }
+
+    // The spans in the order they ended.
+    finished_spans() is @FinishedSpan {
+        spans.value();
+    }
+
+    // How many spans ended.
+    size() is int {
+        spans.value().size();
+    }
+}
+
+// An attribute as OTLP JSON.
+hidden object Attribute {
+    has key is string;
+    has value is AttributeValue;
+
+    Attribute(:key, :value);
+
+    json() is Json {
+        let typed = match value {
+            case AttributeValue.text(text): Json(JsonField("stringValue", text));
+            case AttributeValue.whole(number): self.whole(number);
+            case AttributeValue.number(number): Json(JsonField("doubleValue", number));
+            case AttributeValue.flag(flag): Json(JsonField("boolValue", flag));
+        };
+        Json(JsonField("key", key), JsonField("value", typed));
+    }
+
+    hidden whole(number is int) is Json {
+        let limit = (2).pow(63);
+        if number >= 0 - limit && number < limit {
+            Json(JsonField("intValue", number.string()));
+        }
+        else {
+            Json(JsonField("stringValue", number.string()));
+        }
+    }
+}
+
+// Hex digits, as trace context spells them.
+hidden object Hex {
+    has text is string;
+
+    Hex(:text);
+
+    // Only lowercase hex digits.
+    digits() is bool {
+        text.characters().all() -> c {
+            let code = c.code();
+            (code >= 48 && code <= 57) || (code >= 97 && code <= 102);
+        };
+    }
+
+    // size lowercase hex digits, not all zero.
+    identifier(size is int) is bool {
+        text.length() == size && self.digits() && text != "0".repeat(size);
+    }
+
+    // Two digits as a number.
+    byte() is int {
+        let digits = "0123456789abcdef";
+        (digits.find(text.slice(0, 1)) else 0) * 16 + (digits.find(text.slice(1, 2)) else 0);
+    }
+}
