@@ -1,0 +1,190 @@
+module opentelemetry/http;
+
+import "trace" take Tracer, Span, SpanKind, Traceparent;
+import "web/request" take WebRequest;
+import "web/exception" take Exception;
+import "http/message" take Request, RequestHead, Responding;
+import "http/exchange" take Exchanging, ClientResponse;
+import "http/client" take HttpClient;
+import "http/header" take Header;
+import "http/method" take MethodName;
+import "http/status" take StatusCode;
+import "url/value" take ParsedUrl;
+
+// Trace context over HTTP, for std's web stack and client.
+//
+// Server side, an endpoint that takes the request's span:
+//
+//     Get(path: "/notes/:id", endpoint: Traced(tracer: tracer, route: "/notes/:id", endpoint: notes).reply)
+//
+// Client side, a call that continues a span in another service:
+//
+//     let reply = await TracedClient().get(url: "http://notes/notes/1", parent: span);
+//
+// By default spans carry only bounded, non-sensitive attributes: the method,
+// the route pattern, the scheme, the server's host and port, and the status
+// code. Never the full URL, the query, header fields, bodies, cookies or the
+// client's address: an endpoint adds what it needs with span.set().
+
+// The methods named in attributes; any other is "_OTHER", as the HTTP
+// semantic conventions ask.
+const KNOWN_METHODS = [
+    "GET",
+    "HEAD",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "OPTIONS",
+    "TRACE",
+    "CONNECT"
+];
+
+// An endpoint that is handed its request's server span.
+role TracedEndpoint {
+    // The reply to request; span is the request's span, for attributes,
+    // events and child spans.
+    async reply(request is WebRequest, span is Span) is Responding;
+}
+
+// A server span around an endpoint: continues the trace of the request's
+// `traceparent` (or starts one), names the span `METHOD route`, records the
+// status code and marks 5xx and failures as errors.
+object Traced {
+    has tracer is Tracer;
+    has route is string;
+    has endpoint is TracedEndpoint;
+
+    // endpoint, traced by tracer under route, the route's pattern.
+    Traced(:tracer, :route, :endpoint);
+
+    // The endpoint's reply, inside its span; give this to a route.
+    async reply(request is WebRequest) is Responding {
+        let method = Method(token: MethodName(request.method()).string()).attribute();
+        let context = Traceparent(
+            header: request.header().maybe("traceparent").text() else "",
+            state: request.header().maybe("tracestate").text() else ""
+        ).context();
+        let name = (if method == "_OTHER": "HTTP" else: method) + " " + route;
+        let span = match context {
+            case Maybe.some(parent): tracer.continued(name, parent, SpanKind.server);
+            case Maybe.none: tracer.span(name, SpanKind.server);
+        };
+        span.set("http.request.method", method);
+        span.set("http.route", route);
+        span.set("url.scheme", if request.context().secure(): "https" else: "http");
+        let answer is Responding = try {
+            await endpoint.reply(request, span);
+        }
+        catch Exception.status(code, _) {
+            span.set("http.response.status_code", code);
+            if code >= 500 {
+                span.failed("HTTP " + code.string());
+            }
+            throw;
+        }
+        catch stopped is Cancelled {
+            span.event("cancelled");
+            throw stopped;
+        }
+        catch failure is Error {
+            span.set("http.response.status_code", 500);
+            span.set("error.type", failure.text());
+            span.failed(failure);
+            throw failure;
+        };
+        let code = StatusCode(answer.response()::Head::status).number();
+        span.set("http.response.status_code", code);
+        if code >= 500 {
+            span.failed("HTTP " + code.string());
+        }
+        span.end();
+        answer;
+    }
+}
+
+// An HTTP client whose calls are client spans that continue a parent span,
+// with the parent's trace passed on in `traceparent` (and `tracestate`).
+object TracedClient {
+    has client is Exchanging;
+
+    // Calls through client, a plain HttpClient unless told.
+    TracedClient(client is Exchanging = HttpClient()) {
+        self.client = client;
+    }
+
+    // GET url as a child of parent.
+    async get(url is string, parent is Span) is ClientResponse {
+        await self.response(request: Request(url: url), parent: parent);
+    }
+
+    // request as a child span of parent. 4xx and 5xx answers and failures
+    // mark the span as an error.
+    async response(request is Request, parent is Span) is ClientResponse {
+        let head = request::Head::target;
+        let method = Method(token: MethodName(request::Head::method).string()).attribute();
+        let span = parent.child(if method == "_OTHER": "HTTP" else: method, SpanKind.client);
+        let parts = ParsedUrl(head.url().string()).parts();
+        span.set("http.request.method", method);
+        span.set("url.scheme", parts::Parts::scheme);
+        span.set("server.address", parts::Parts::host else "");
+        span.set(
+            "server.port",
+            parts::Parts::port else (if parts::Parts::scheme == "https": 443 else: 80)
+        );
+        let context = span.context();
+        let traced = request::Head::headers.addition(
+            Header(name: "traceparent", value: context.traceparent())
+        );
+        let headers = match context.tracestate() {
+            case Maybe.some(state): traced.addition(Header(name: "tracestate", value: state));
+            case Maybe.none: traced;
+        };
+        let sent = Request(
+            head: RequestHead(
+                target: head,
+                method: request::Head::method,
+                headers: headers,
+                version: request::Head::version
+            ),
+            body: request.body()
+        );
+        let response = try {
+            await client.response(sent);
+        }
+        catch stopped is Cancelled {
+            span.event("cancelled");
+            throw stopped;
+        }
+        catch failure is Error {
+            span.set("error.type", failure.text());
+            span.failed(failure);
+            throw failure;
+        };
+        let code = response::Head::code;
+        span.set("http.response.status_code", code);
+        if code >= 400 {
+            span.failed("HTTP " + code.string());
+        }
+        span.end();
+        response;
+    }
+}
+
+// A method token as the attribute names it.
+hidden object Method {
+    has token is string;
+
+    Method(:token);
+
+    attribute() is string {
+        if KNOWN_METHODS.contains(token): token else: "_OTHER";
+    }
+}
+
+test "methods outside the known set are _OTHER" {
+    test.is(Method(token: "GET").attribute(), "GET");
+    test.is(Method(token: "CONNECT").attribute(), "CONNECT");
+    test.is(Method(token: "PURGE").attribute(), "_OTHER");
+    test.is(Method(token: "get").attribute(), "_OTHER");
+}
