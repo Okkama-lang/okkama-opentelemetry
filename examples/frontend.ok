@@ -1,0 +1,79 @@
+module examples/frontend;
+
+// The frontend of the cross-service example: GET /pages/:id asks the backend
+// (BACKEND_URL, http://127.0.0.1:9601) for the note and wraps it. Serves on
+// PORT (9600) until SIGTERM, then exports the spans it still holds.
+
+import "pkg/opentelemetry/src/trace" take Tracer, Resource, Span;
+import "pkg/opentelemetry/src/otlp" take OtlpHttpExporter, BatchSpans;
+import "pkg/opentelemetry/src/http" take Traced, TracedEndpoint, TracedClient;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Get;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "http/message" take Responding;
+import "http/status" take StatusCode;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// Pages made of the backend's notes.
+object Pages does TracedEndpoint {
+    has backend is string;
+    has client is TracedClient;
+
+    // Pages of the notes at backend, asked through client.
+    Pages(:backend, :client);
+
+    // The page of note id, with the backend's status.
+    async reply(request is WebRequest, span is Span) is Responding {
+        let id = request.path().int("id");
+        let render = span.child("render page");
+        let note = await client.get(url: backend + "/notes/" + id.string(), parent: render);
+        let text = await note.text();
+        render.end();
+        TextReply(text: "page of " + text, status: StatusCode(note::Head::code).status());
+    }
+}
+
+async main() is int {
+    let env = Environment();
+    let port = env.maybe("PORT").int() else 9600;
+    let backend = env.maybe("BACKEND_URL").text() else "http://127.0.0.1:9601";
+    let collector = env.maybe("OTEL_EXPORTER_OTLP_ENDPOINT").text() else "http://127.0.0.1:4318";
+    let batch = BatchSpans(exporter: OtlpHttpExporter(endpoint: collector + "/v1/traces"));
+    let run is async () is void = batch.run;
+    let exporting = spawn run();
+    let tracer = Tracer(
+        resource: Resource(service: "pages-frontend", version: "0.1.0"),
+        processor: batch
+    );
+    // The backend is on this machine; a client reaches only public addresses
+    // unless told.
+    let pages = Pages(
+        backend: backend,
+        client: TracedClient(client: HttpClient(endpoints: LoopbackEndpoints()))
+    );
+    let routes = WebRoutes(
+        Get(
+            path: "/pages/:id",
+            endpoint: Traced(tracer: tracer, route: "/pages/:id", endpoint: pages).reply
+        )
+    );
+    Stdout().writeln("frontend on 127.0.0.1:" + port.string());
+    await WebApplication(routes).listen(address: "127.0.0.1", port: port);
+    let delivered = await batch.shutdown(limit: Duration(seconds: 5.rat()));
+    exporting.cancel();
+    Stdout().writeln(
+        "frontend delivered ",
+        delivered,
+        " at shutdown; dropped ",
+        batch.dropped(),
+        ", failed ",
+        batch.failed(),
+        (batch.last_failure() else "")
+    );
+    0;
+}

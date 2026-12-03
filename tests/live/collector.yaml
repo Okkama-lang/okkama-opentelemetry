@@ -1,0 +1,24 @@
+# The collector of the live test: OTLP/HTTP in, every span written to a JSON
+# file (one ExportTraceServiceRequest per line) and forwarded to Jaeger.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  file:
+    path: /out/traces.jsonl
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+service:
+  telemetry:
+    logs:
+      level: info
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file, otlp/jaeger]
