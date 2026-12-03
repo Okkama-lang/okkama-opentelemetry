@@ -243,6 +243,8 @@ await batch.shutdown(limit: Duration(seconds: 5.rat()));
 exporting.cancel();
 ```
 
+- `spawn batch.run()` is refused by Okkama 0.7.2 (only a fresh receiver or a bound action value
+  can be spawned), hence the `let run is async () is void = batch.run;` line (Okkama #1288).
 - **Bounded batching.** `BatchSpans(capacity: 2048, batch: 512, delay: 1 s)`: a span that ends
   is queued without waiting; past `capacity` it is dropped and counted. `run()` exports at most
   `batch` spans per request every `delay`.
