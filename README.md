@@ -24,9 +24,12 @@ no license is granted. Do not add one without his decision.
 | Platform | Unit tests, clean Blade project | Live Collector + Jaeger |
 |---|---|---|
 | macOS arm64 | verified locally | verified locally (Docker Desktop) |
-| Linux x86_64 | see CI | see CI |
+| Linux x86_64 | CI on `ubuntu-24.04`; also locally from a clean clone with the released Linux archive in Docker (amd64 emulation) | CI on `ubuntu-24.04` |
 
-CI: the workflow is [.github/workflows/ci.yml](.github/workflows/ci.yml).
+CI: [GitHub Actions](https://github.com/Okkama-lang/okkama-opentelemetry/actions/workflows/ci.yml)
+([.github/workflows/ci.yml](.github/workflows/ci.yml)) on every push and pull request: the checks
+and unit tests with the released Okkama 0.7.2 (sha256 checked), and the live run against the
+Collector and Jaeger on `ubuntu-24.04`.
 
 ## Install
 
