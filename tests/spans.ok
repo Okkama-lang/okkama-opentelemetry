@@ -1,0 +1,217 @@
+module suite/spans;
+
+// Spans through RecordedSpans, with seeded ids and a manual clock so the
+// OTLP JSON is exact.
+
+import "src/trace" take Tracer, Resource, Span, SpanKind, SpanContext, SpanLimits, RecordedSpans,
+    Traceparent;
+import "random/source" take PcgRandom;
+import "testing/time" take ManualClock;
+import "time/clock" take Instant, SystemClock;
+import "time/duration" take Duration;
+import "async/collect" take AllFutures;
+import "collections/sequence" take Sequencing;
+import "json" take Json;
+
+hidden enum Refused is Error = (card(reason is string));
+
+// A piece of work in its own task, timed by a span of its caller's trace.
+hidden object Step {
+    has span is Span;
+
+    Step(:span);
+
+    async run(index is int) is string {
+        span.set("step", index);
+        await SystemClock().wait(Duration(seconds: rat(1, 1000)));
+        span.end();
+        span.context().trace();
+    }
+}
+
+hidden object Fixture {
+    has recorded is RecordedSpans;
+    has clock is ManualClock;
+
+    Fixture() {
+        self.recorded = RecordedSpans();
+        self.clock = ManualClock(Instant(Duration(seconds: 1700000000.rat())));
+    }
+
+    tracer(limits is SpanLimits = SpanLimits()) is Tracer {
+        Tracer(
+            resource: Resource(service: "shop", version: "1.2.0"),
+            processor: recorded,
+            scope: "suite",
+            clock: clock,
+            random: PcgRandom(seed: 7),
+            limits: limits
+        );
+    }
+
+    later(milliseconds is int) is void {
+        clock.advance(Duration(seconds: rat(milliseconds, 1000)));
+    }
+
+    spans() is @Json {
+        recorded.json();
+    }
+
+    size() is int {
+        recorded.size();
+    }
+
+    clock() is ManualClock {
+        clock;
+    }
+}
+
+test "a root, a child and the OTLP JSON of both" {
+    let fixture = Fixture();
+    let tracer = fixture.tracer();
+    let root = tracer.span("checkout", SpanKind.server);
+    root.set("cart.items", 3);
+    root.set("cart.total", 12.5);
+    root.set("cart.gift", false);
+    root.set("currency", "EUR");
+    fixture.later(5);
+    let charge = root.child("charge", SpanKind.client);
+    charge.event("retry", ["attempt": "2"]);
+    fixture.later(20);
+    charge.failed(Refused.card("expired"));
+    charge.end();
+    root.succeeded();
+    root.end();
+    let spans = fixture.spans();
+    test.is(spans.size(), 2);
+    let charged = spans[0];
+    let checkout = spans[1];
+    test.is(charged.text("traceId"), checkout.text("traceId"));
+    test.is(charged.text("parentSpanId"), checkout.text("spanId"));
+    test.is(checkout.maybe("parentSpanId").text(), Maybe<string>.none);
+    test.is(checkout.text("traceId").length(), 32);
+    test.is(checkout.text("spanId").length(), 16);
+    test.is(checkout.int("kind"), 2);
+    test.is(charged.int("kind"), 3);
+    test.is(checkout.text("startTimeUnixNano"), "1700000000000000000");
+    test.is(checkout.text("endTimeUnixNano"), "1700000000025000000");
+    test.is(charged.text("startTimeUnixNano"), "1700000000005000000");
+    test.is(
+        checkout.get("attributes").string(),
+        "[{\"key\":\"cart.gift\",\"value\":{\"boolValue\":false}}," +
+            "{\"key\":\"cart.items\",\"value\":{\"intValue\":\"3\"}}," +
+            "{\"key\":\"cart.total\",\"value\":{\"doubleValue\":12.5}}," +
+            "{\"key\":\"currency\",\"value\":{\"stringValue\":\"EUR\"}}]"
+    );
+    test.is(checkout.get("status").string(), "{\"code\":1}");
+    test.is(
+        charged.get("status").string(),
+        "{\"code\":2,\"message\":\"Refused.card(\\\"expired\\\")\"}"
+    );
+    test.is(
+        charged.get("events").string(),
+        "[{\"timeUnixNano\":\"1700000000005000000\",\"name\":\"retry\",\"attributes\":[{\"key\":\"attempt\",\"value\":{\"stringValue\":\"2\"}}]}," +
+            "{\"timeUnixNano\":\"1700000000025000000\",\"name\":\"exception\",\"attributes\":[{\"key\":\"exception.message\",\"value\":{\"stringValue\":\"Refused.card(\\\"expired\\\")\"}}]}]"
+    );
+}
+
+test "a span ends once, and at the end of its scope if nobody ended it" {
+    let fixture = Fixture();
+    let tracer = fixture.tracer();
+    {
+        let forgotten = tracer.span("forgotten");
+        forgotten.set("k", "v");
+    }
+    test.is(fixture.size(), 1);
+    let twice = tracer.span("twice");
+    twice.end();
+    twice.set("late", true);
+    twice.end();
+    test.is(fixture.size(), 2);
+}
+
+test "limits drop attributes and events and cut long values" {
+    let fixture = Fixture();
+    let tracer = fixture.tracer(SpanLimits(attributes: 2, events: 1, value_length: 4));
+    let span = tracer.span("limited");
+    span.set("a", "abcdefgh");
+    span.set("b", 1);
+    span.set("c", 2);
+    span.set("a", "xy");
+    span.event("one");
+    span.event("two", ["note": "0123456789"]);
+    span.end();
+    let json = fixture.spans()[0];
+    test.is(json.get("attributes").size(), 2);
+    test.is(json.int("droppedAttributesCount"), 1);
+    test.is(json.get("attributes").at(0).get("value").text("stringValue"), "xy");
+    test.is(json.get("events").size(), 1);
+    test.is(json.int("droppedEventsCount"), 1);
+    let long = tracer.span("long");
+    long.set("text", "abcdefgh");
+    long.end();
+    test.is(fixture.spans()[1].get("attributes").at(0).get("value").text("stringValue"), "abcd");
+}
+
+test "a remote parent is continued, an unsampled one records nothing" {
+    let fixture = Fixture();
+    let tracer = fixture.tracer();
+    let sampled = Traceparent(
+        header: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        state: "vendor=x"
+    ).context() else SpanContext(trace_id: "1".repeat(32), span_id: "1".repeat(16));
+    let span = tracer.continued("handle", sampled, SpanKind.server);
+    test.is(span.context().trace(), "4bf92f3577b34da6a3ce929d0e0e4736");
+    test.ok(span.context().traceparent().starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+    test.is(span.context().tracestate(), Maybe.some("vendor=x"));
+    span.end();
+    let json = fixture.spans()[0];
+    test.is(json.text("parentSpanId"), "00f067aa0ba902b7");
+    test.is(json.text("traceState"), "vendor=x");
+    let unsampled = SpanContext(
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        sampled: false
+    );
+    let quiet = tracer.continued("quiet", unsampled);
+    test.ok(quiet.context().traceparent().ends_with("-00"));
+    quiet.child("quieter").end();
+    quiet.end();
+    test.is(fixture.size(), 1);
+}
+
+async test "a span's context reaches work in other tasks" {
+    let fixture = Fixture();
+    let tracer = fixture.tracer();
+    let root = tracer.span("batch");
+    let steps is @Future<string> = (0..4).map() -> i {
+        Step(span: root.child("step")).run(i);
+    };
+    let traces is Sequencing<string> = await AllFutures(origins: steps).results();
+    root.end();
+    test.is(traces.size(), 4);
+    let spans = fixture.spans();
+    test.is(spans.size(), 5);
+    let parent = spans[4].text("spanId");
+    for 0..4 -> i {
+        test.is(spans[i].text("parentSpanId"), parent);
+        test.is(spans[i].text("traceId"), root.context().trace());
+    }
+}
+
+test "the resource names the service and the SDK" {
+    test.is(
+        Resource(
+            service: "shop",
+            version: "1.2.0",
+            attributes: ["deployment.environment.name": "test"]
+        ).json().string(),
+        "{\"attributes\":[" +
+            "{\"key\":\"deployment.environment.name\",\"value\":{\"stringValue\":\"test\"}}," +
+            "{\"key\":\"service.name\",\"value\":{\"stringValue\":\"shop\"}}," +
+            "{\"key\":\"service.version\",\"value\":{\"stringValue\":\"1.2.0\"}}," +
+            "{\"key\":\"telemetry.sdk.language\",\"value\":{\"stringValue\":\"okkama\"}}," +
+            "{\"key\":\"telemetry.sdk.name\",\"value\":{\"stringValue\":\"okkama-opentelemetry\"}}," +
+            "{\"key\":\"telemetry.sdk.version\",\"value\":{\"stringValue\":\"0.1.0\"}}]}"
+    );
+}
