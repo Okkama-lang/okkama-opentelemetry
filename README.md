@@ -8,8 +8,7 @@ Rust, nothing to compile but Okkama.
 Status: 0.1.0, work in progress on branch `work/opentelemetry-package`. Not released, not tagged.
 Traces only: no metrics or logs signal.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## Requirements and compatibility
 
@@ -298,3 +297,17 @@ scripts/live-test.sh   # real Collector and Jaeger in Docker
   attributes, tracestate), error statuses, that no secret and no URL/address attribute was
   exported, that all 40 concurrent traces are complete, and that both services flushed at
   shutdown with nothing dropped or failed.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
