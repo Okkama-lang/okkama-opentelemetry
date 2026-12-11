@@ -8,14 +8,13 @@ Rust, nothing to compile but Okkama.
 Status: 0.1.0, work in progress on branch `work/opentelemetry-package`. Not released, not tagged.
 Traces only: no metrics or logs signal.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does,
-no license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives) | |
+| Okkama / Blade | 0.7.5 (released archives) | |
 | OTLP | OTLP/HTTP with JSON encoding (`application/json`, `POST /v1/traces`) | protobuf and gRPC are not implemented |
 | OpenTelemetry Collector | contrib 0.166.0 | tested live; any OTLP/HTTP receiver should work |
 | Jaeger | 2.23.0 | tested live, behind the collector |
@@ -23,12 +22,12 @@ no license is granted. Do not add one without his decision.
 
 | Platform | Unit tests, clean Blade project | Live Collector + Jaeger |
 |---|---|---|
-| macOS arm64 | verified locally | verified locally (Docker Desktop) |
-| Linux x86_64 | CI on `ubuntu-24.04`; also locally from a clean clone with the released Linux archive in Docker (amd64 emulation) | CI on `ubuntu-24.04` |
+| macOS arm64 | verified locally (released 0.7.5 archive) | verified locally (Docker Desktop) |
+| Linux x86_64 | CI on `ubuntu-24.04` (released 0.7.5 archive) | CI on `ubuntu-24.04` |
 
 CI: [GitHub Actions](https://github.com/Okkama-lang/okkama-opentelemetry/actions/workflows/ci.yml)
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)) on every push and pull request: the checks
-and unit tests with the released Okkama 0.7.2 (sha256 checked), and the live run against the
+and unit tests with the released Okkama 0.7.5 (sha256 checked), and the live run against the
 Collector and Jaeger on `ubuntu-24.04`.
 
 ## Install
@@ -276,7 +275,7 @@ exporting.cancel();
 ## Tests
 
 ```sh
-scripts/install-okkama.sh 0.7.2 macos-aarch64 "$PWD/.test/okkama"   # or linux-x86_64; checks the .sha256
+scripts/install-okkama.sh 0.7.5 macos-aarch64 "$PWD/.test/okkama"   # or linux-x86_64; checks the .sha256
 export PATH="$PWD/.test/okkama/bin:$PATH"
 scripts/check.sh       # fmt, check, lint, unit tests, README, clean Blade projects
 scripts/live-test.sh   # real Collector and Jaeger in Docker
@@ -298,3 +297,17 @@ scripts/live-test.sh   # real Collector and Jaeger in Docker
   attributes, tracestate), error statuses, that no secret and no URL/address attribute was
   exported, that all 40 concurrent traces are complete, and that both services flushed at
   shutdown with nothing dropped or failed.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.

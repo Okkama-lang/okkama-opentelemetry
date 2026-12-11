@@ -12,7 +12,7 @@
 #     shutdown flush;
 #  4. checks the collector's file and Jaeger's HTTP API (tests/live/verify.py).
 #
-# Needs okkama and blade (0.7.2) on PATH, docker, curl and python3. Containers,
+# Needs okkama and blade (0.7.5) on PATH, docker, curl and python3. Containers,
 # network and servers are removed on exit.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"

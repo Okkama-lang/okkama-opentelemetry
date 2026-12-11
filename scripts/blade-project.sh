@@ -7,7 +7,7 @@
 #
 #     scripts/blade-project.sh DIR examples/quickstart.ok
 #
-# Needs okkama and blade (0.7.2) on PATH. Prints the project directory.
+# Needs okkama and blade (0.7.5) on PATH. Prints the project directory.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 work="${1:?project directory}"
