@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.2"
+  OKKAMA_VERSION: "0.7.5"
 
 jobs:
   check:

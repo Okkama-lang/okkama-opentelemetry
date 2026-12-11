@@ -11,7 +11,7 @@
 #     services of the cross-service example, each linted. The quickstart
 #     needs a collector to run; scripts/live-test.sh runs it with `blade run`.
 #
-# Needs okkama and blade (0.7.2) on PATH, rsync and python3.
+# Needs okkama and blade (0.7.5) on PATH, rsync and python3.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"
