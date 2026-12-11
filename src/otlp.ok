@@ -268,14 +268,12 @@ object BatchSpans does SpanProcessing {
             last if now.size() == 0;
             let taken = now.take(batch);
             queue.replace(now.drop(batch));
-            let delivery = try {
-                await exporter.export(taken);
-            }
-            catch stopped is Cancelled {
-                // An export cut short by shutdown's deadline loses its batch.
-                self.counted("failed", taken.size());
-                throw stopped;
-            };
+            // An export cut short (shutdown's deadline, a cancelled flush) loses its batch: it counts as failed
+            // until it returns. Cancelled is not caught, so a deadline that stops the export is TimedOut to
+            // Within (Okkama #1335: an origin that catches Cancelled and throws decides its own outcome).
+            self.counted("failed", taken.size());
+            let delivery = await exporter.export(taken);
+            self.counted("failed", -taken.size());
             match delivery {
                 case Delivery.delivered(rejected) {
                     self.counted("delivered", taken.size() - rejected);
