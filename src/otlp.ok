@@ -1,0 +1,438 @@
+module opentelemetry/otlp;
+
+import "trace" take FinishedSpan, SpanProcessing;
+import "async/atomic" take Atomic;
+import "async/timeout" take Within, TimedOut;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "http/exchange" take Exchanging;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/header" take Headers;
+import "http/body" take JsonBody;
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "time/clock" take Timing, SystemClock;
+import "time/duration" take Duration;
+
+// Finished spans to an OpenTelemetry Collector over OTLP/HTTP (JSON), in
+// bounded batches:
+//
+//     let exporter = OtlpHttpExporter(endpoint: "http://127.0.0.1:4318/v1/traces");
+//     let batch = BatchSpans(exporter: exporter);
+//     let exporting = spawn batch.run();
+//     … spans end into batch …
+//     await batch.shutdown(limit: Duration(seconds: 5.rat()));
+//     exporting.cancel();
+//
+// A span is never waited for: when the queue is full it is dropped and
+// counted. Exports retry what the collector asks to retry (429, 502, 503,
+// 504, or no answer) with backoff, honouring Retry-After, within the
+// exporter's time limit; while they wait, the queue absorbs new spans up to
+// its capacity.
+
+// What became of one export.
+//
+// - `delivered`: the collector accepted the batch; `rejected` of its spans it
+//   refused (OTLP partial success).
+// - `failed`: the batch is lost; reason says why.
+enum Delivery = (delivered(rejected is int), failed(reason is string));
+
+// A setting of the batch exporter that cannot work.
+//
+// - `setting`: reason says which.
+enum InvalidExport is Error = (setting(reason is string));
+
+// Where batches of spans are sent.
+role SpanExporting {
+    // Sends spans; waits as long as the exporter's own limits allow.
+    async export(spans is @FinishedSpan) is Delivery;
+}
+
+// Spans as the body of an OTLP/HTTP JSON request: grouped by resource and
+// instrumentation scope.
+object OtlpTraces {
+    has spans is @FinishedSpan;
+
+    // The request body for spans.
+    OtlpTraces(:spans);
+
+    // `{"resourceSpans": [...]}`.
+    json() is Json {
+        let empty is %string:@FinishedSpan = [:];
+        let groups = spans.reduce(empty) -> all, span {
+            let key = span.origin().key();
+            all + [key: (all[key] else self.no_spans()) + [span]];
+        };
+        Json(
+            JsonField(
+                "resourceSpans",
+                Json(items: groups.values().map() -> group {
+                    let origin = group[0].origin();
+                    Json(
+                        JsonField("resource", origin.resource_json()),
+                        JsonField(
+                            "scopeSpans",
+                            Json(items: [
+                                Json(
+                                    JsonField("scope", origin.scope_json()),
+                                    JsonField(
+                                        "spans",
+                                        Json(items: group.map() -> span {
+                                            span.json();
+                                        })
+                                    )
+                                )
+                            ])
+                        )
+                    );
+                })
+            )
+        );
+    }
+
+    hidden no_spans() is @FinishedSpan {
+        [];
+    }
+}
+
+// The OTLP/HTTP exporter: posts batches as JSON to a collector's
+// `/v1/traces`.
+//
+// Each attempt is limited to timeout. 429, 502, 503 and 504, a timeout and a
+// connection failure are retried up to attempts times in all, after backoff
+// doubled each time or the Retry-After the collector gave (at most 30 s);
+// any other answer fails the batch at once. headers go with every request,
+// for a collector that wants a token: they are never logged or exported.
+//
+// The default client may connect to any address, loopback and private ones
+// included: a collector is usually a local agent or sidecar, and its address
+// is the operator's setting, not input from outside.
+object OtlpHttpExporter does SpanExporting {
+    has endpoint is string;
+    has headers is Headers;
+    has timeout is Duration;
+    has attempts is int;
+    has backoff is Duration;
+    has client is Exchanging;
+    has clock is Timing;
+
+    // An exporter to endpoint, `http://127.0.0.1:4318/v1/traces` unless told.
+    OtlpHttpExporter(
+        endpoint is string = "http://127.0.0.1:4318/v1/traces",
+        headers is Headers = Headers(),
+        timeout is Duration = Duration(seconds: 10.rat()),
+        attempts is int = 5,
+        backoff is Duration = Duration(seconds: rat(1, 2)),
+        client is Exchanging = HttpClient(endpoints: AllEndpoints()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm attempts >= 1 else throw InvalidExport.setting("attempts must be at least one");
+        self.endpoint = endpoint;
+        self.headers = headers;
+        self.timeout = timeout;
+        self.attempts = attempts;
+        self.backoff = backoff;
+        self.client = client;
+        self.clock = clock;
+    }
+
+    // Posts spans, retrying as above.
+    async export(spans is @FinishedSpan) is Delivery {
+        let body = OtlpTraces(spans: spans).json();
+        let rounds = 1..=attempts;
+        for rounds -> attempt {
+            let answer = await self.attempted(body);
+            match answer {
+                case Attempt.done(delivery) {
+                    return delivery;
+                }
+                case Attempt.again(wait, reason) {
+                    if attempt == attempts {
+                        return Delivery.failed(
+                            reason + " after " + attempts.string() + " attempts"
+                        );
+                    }
+                    let doubled = backoff.times((2).pow(attempt - 1).rat());
+                    await clock.wait(if wait > Duration(seconds: 0.rat()): wait else: doubled);
+                }
+            };
+        }
+        Delivery.failed("no attempt");
+    }
+
+    hidden async attempted(body is Json) is Attempt {
+        let request = Request(
+            url: endpoint,
+            method: Method.post,
+            content: JsonBody(body),
+            headers: headers
+        );
+        try {
+            let response = await Within(
+                origin: client.response(request),
+                limit: timeout,
+                clock: clock
+            ).outcome();
+            let code = response::Head::code;
+            let text = await response.text();
+            if code >= 200 && code < 300 {
+                Attempt.done(Delivery.delivered(PartialSuccess(text: text).rejected()));
+            }
+            else if code == 429 || code == 502 || code == 503 || code == 504 {
+                let after = response::Head::headers.maybe("Retry-After").text() else "";
+                Attempt.again(RetryAfter(text: after).wait(), "HTTP " + code.string());
+            }
+            else {
+                Attempt.done(Delivery.failed("HTTP " + code.string()));
+            }
+        }
+        catch e is TimedOut {
+            Attempt.again(Duration(seconds: 0.rat()), "timed out");
+        }
+        catch stopped is Cancelled {
+            throw stopped;
+        }
+        catch failure is Error {
+            Attempt.again(Duration(seconds: 0.rat()), failure.text());
+        };
+    }
+}
+
+// Spans queued in memory and exported in batches by a task of their own.
+//
+// - finished() queues a span without waiting; past capacity it is dropped
+//   and counted, so a slow or absent collector never holds up the program
+//   and memory stays bounded.
+// - run() exports every delay, at most batch spans per export, until it is
+//   cancelled or the processor is shut down.
+// - flush() exports what is queued now; shutdown(limit:) stops taking spans,
+//   exports what is left within limit and counts the rest as dropped.
+object BatchSpans does SpanProcessing {
+    has exporter is SpanExporting;
+    has capacity, batch is int;
+    has delay is Duration;
+    has clock is Timing;
+    has queue is Atomic<@FinishedSpan>;
+    has counts is Atomic<%string:int>;
+    has open is Atomic<bool>;
+    has failure is Atomic<string>;
+
+    // A batch processor exporting through exporter: at most capacity spans
+    // queued (2048), batch spans per export (512), every delay (1 s).
+    BatchSpans(
+        exporter is SpanExporting,
+        capacity is int = 2048,
+        batch is int = 512,
+        delay is Duration = Duration(seconds: 1.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm capacity >= 1 else throw InvalidExport.setting("capacity must be at least one");
+        confirm batch >= 1 && batch <= capacity
+            else throw InvalidExport.setting("batch must be between 1 and capacity");
+        self.exporter = exporter;
+        self.capacity = capacity;
+        self.batch = batch;
+        self.delay = delay;
+        self.clock = clock;
+        self.queue = Atomic([]);
+        self.counts = Atomic(["delivered": 0, "dropped": 0, "failed": 0, "rejected": 0]);
+        self.open = Atomic(true);
+        self.failure = Atomic("");
+    }
+
+    // Queues span, or drops it when the queue is full or shut.
+    finished(span is FinishedSpan) is void {
+        let now = queue.value();
+        if open.value() && now.size() < capacity {
+            queue.replace(now + [span]);
+        }
+        else {
+            self.counted("dropped", 1);
+        }
+    }
+
+    // Exports every delay until cancelled or shut down.
+    async run() is void {
+        loop {
+            last if !open.value();
+            await clock.wait(delay);
+            await self.flush();
+        }
+    }
+
+    // Exports what is queued now, batch by batch; the spans delivered.
+    async flush() is int {
+        let before = self.delivered();
+        loop {
+            let now = queue.value();
+            last if now.size() == 0;
+            let taken = now.take(batch);
+            queue.replace(now.drop(batch));
+            // An export cut short (shutdown's deadline, a cancelled flush) loses its batch: it counts as failed
+            // until it returns. Cancelled is not caught, so a deadline that stops the export is TimedOut to
+            // Within (Okkama #1335: an origin that catches Cancelled and throws decides its own outcome).
+            self.counted("failed", taken.size());
+            let delivery = await exporter.export(taken);
+            self.counted("failed", -taken.size());
+            match delivery {
+                case Delivery.delivered(rejected) {
+                    self.counted("delivered", taken.size() - rejected);
+                    self.counted("rejected", rejected);
+                }
+                case Delivery.failed(reason) {
+                    self.counted("failed", taken.size());
+                    failure.replace(reason);
+                }
+            };
+        }
+        self.delivered() - before;
+    }
+
+    // Stops taking spans and exports the rest within limit; what is still
+    // queued then is dropped. The spans delivered.
+    async shutdown(limit is Duration) is int {
+        open.replace(false);
+        let delivered = try {
+            await Within(origin: self.flush(), limit: limit, clock: clock).outcome();
+        }
+        catch e is TimedOut {
+            0;
+        };
+        let left = queue.value();
+        queue.replace([]);
+        self.counted("dropped", left.size());
+        delivered;
+    }
+
+    // Spans the collector accepted.
+    delivered() is int {
+        counts.value()["delivered"];
+    }
+
+    // Spans dropped: queue full, shut down, or still queued at the deadline.
+    dropped() is int {
+        counts.value()["dropped"];
+    }
+
+    // Spans lost in failed exports, or in one cut short by shutdown.
+    failed() is int {
+        counts.value()["failed"];
+    }
+
+    // Spans the collector refused in a partial success.
+    rejected() is int {
+        counts.value()["rejected"];
+    }
+
+    // Why the last failed export failed, if one did.
+    last_failure() is Maybe<string> {
+        let reason = failure.value();
+        if reason == "": Maybe<string>.none else: Maybe.some(reason);
+    }
+
+    // Spans waiting to be exported.
+    queued() is int {
+        queue.value().size();
+    }
+
+    hidden counted(kind is string, amount is int) is void {
+        let now = counts.value();
+        counts.replace(now + [kind: now[kind] + amount]);
+    }
+}
+
+// One attempt's outcome: final, or to be tried again after wait (zero: the
+// exporter's own backoff).
+hidden enum Attempt = (done(delivery is Delivery), again(wait is Duration, reason is string));
+
+// The `rejectedSpans` of an OTLP partial success; 0 when absent.
+hidden object PartialSuccess {
+    has text is string;
+
+    PartialSuccess(:text);
+
+    // Any body that is not a partial success counts as none rejected.
+    rejected() is int {
+        try? self.read() else 0;
+    }
+
+    hidden read() is int {
+        if text.trim() == "" {
+            return 0;
+        }
+        let root = ParsedJson(text).root();
+        let count = root.maybe("partialSuccess").maybe("rejectedSpans").node();
+        match count {
+            case Maybe.some(value) {
+                // OTLP JSON writes 64-bit integers as strings or as numbers.
+                if value.kind() == JsonKind.string_value {
+                    try? Number(text: value.text()).whole() else 0;
+                }
+                else {
+                    try? value.int() else 0;
+                }
+            }
+            case Maybe.none {
+                0;
+            }
+        };
+    }
+}
+
+// The delay a Retry-After header asks for, in whole seconds (dates are not
+// read); at most 30 s, zero when absent or unreadable.
+hidden object RetryAfter {
+    has text is string;
+
+    RetryAfter(:text);
+
+    wait() is Duration {
+        let digits = text.trim();
+        let seconds = try? Number(text: digits).whole() else 0;
+        Duration(seconds: (if seconds < 0: 0 else: seconds.min(30)).rat());
+    }
+}
+
+// A decimal integer read from text.
+hidden object Number {
+    has text is string;
+
+    Number(:text);
+
+    whole() is int {
+        confirm text.length() > 0
+            && text.length() <= 18
+            && text.characters().all() -> c {
+                c.code() >= 48 && c.code() <= 57;
+            }
+            else throw InvalidExport.setting("not a number: " + text);
+        text.characters().reduce(0) -> sum, c {
+            sum * 10 + c.code() - 48;
+        };
+    }
+}
+
+test "Retry-After in seconds, capped; anything else is no wait" {
+    test.is(RetryAfter(text: "3").wait(), Duration(seconds: 3.rat()));
+    test.is(RetryAfter(text: " 120 ").wait(), Duration(seconds: 30.rat()));
+    test.is(RetryAfter(text: "").wait(), Duration(seconds: 0.rat()));
+    test.is(RetryAfter(text: "Wed, 21 Oct 2026 07:28:00 GMT").wait(), Duration(seconds: 0.rat()));
+}
+
+test "partial success counts rejected spans written either way" {
+    test.is(PartialSuccess(text: "").rejected(), 0);
+    test.is(PartialSuccess(text: "{}").rejected(), 0);
+    test.is(PartialSuccess(text: "{\"partialSuccess\":{\"rejectedSpans\":\"2\"}}").rejected(), 2);
+    test.is(PartialSuccess(text: "{\"partialSuccess\":{\"rejectedSpans\":5}}").rejected(), 5);
+    test.is(PartialSuccess(text: "[1]").rejected(), 0);
+    test.is(PartialSuccess(text: "not json").rejected(), 0);
+}
+
+test "settings that cannot work are refused" {
+    test.is(
+        test.throws(InvalidExport) {
+            OtlpHttpExporter(attempts: 0);
+        },
+        InvalidExport.setting("attempts must be at least one")
+    );
+}

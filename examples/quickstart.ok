@@ -1,0 +1,82 @@
+module quickstart;
+
+import "pkg/opentelemetry/src/trace" take Tracer, Resource, Span;
+import "pkg/opentelemetry/src/otlp" take OtlpHttpExporter, BatchSpans;
+import "pkg/opentelemetry/src/http" take Traced, TracedEndpoint, TracedClient;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Get;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "http/message" take Responding;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// An endpoint that is handed its request's span.
+object Notes does TracedEndpoint {
+    // The notes.
+    Notes();
+
+    // A note, with a child span for loading it.
+    async reply(request is WebRequest, span is Span) is Responding {
+        let id = request.path().int("id");
+        span.set("note.id", id);
+        let load = span.child("load note");
+        load.end();
+        TextReply("note " + id.string());
+    }
+}
+
+async main() is int {
+    let out = Stdout();
+    let base = Environment()
+        .maybe("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .text() else "http://127.0.0.1:4318";
+
+    // Spans go to the collector in batches, from a task of their own.
+    let batch = BatchSpans(exporter: OtlpHttpExporter(endpoint: base + "/v1/traces"));
+    let run is async () is void = batch.run;
+    let exporting = spawn run();
+    let tracer = Tracer(
+        resource: Resource(service: "quickstart", version: "0.1.0"),
+        processor: batch
+    );
+
+    // A traced endpoint, served on a free loopback port.
+    let routes = WebRoutes(
+        Get(
+            path: "/notes/:id",
+            endpoint: Traced(tracer: tracer, route: "/notes/:id", endpoint: Notes()).reply
+        )
+    );
+    let server = (await WebApplication(routes).server("127.0.0.1", 0)).started();
+
+    // A span of our own, and an HTTP call inside it: the call carries the
+    // trace to the endpoint in its traceparent header.
+    let span = tracer.span("quickstart");
+    let client = TracedClient(client: HttpClient(endpoints: LoopbackEndpoints()));
+    let reply = await client.get(
+        url: "http://127.0.0.1:" + server::Local::port.string() + "/notes/1",
+        parent: span
+    );
+    out.writeln("reply: ", await reply.text());
+    span.end();
+    await server.drain(limit: Duration(seconds: 5.rat()));
+
+    // Export what is left before exiting, within five seconds.
+    await batch.shutdown(limit: Duration(seconds: 5.rat()));
+    exporting.cancel();
+    out.writeln("trace ", span.context().trace());
+    out.writeln(
+        "delivered ",
+        batch.delivered(),
+        ", dropped ",
+        batch.dropped(),
+        ", failed ",
+        batch.failed()
+    );
+    out.writeln(batch.last_failure() else "no export failed");
+    0;
+}

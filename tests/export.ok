@@ -1,0 +1,221 @@
+module suite/export;
+
+// The exporter against a stub collector served on loopback, and the batch
+// processor's bounds, backpressure and shutdown against fake exporters.
+
+import "src/trace" take Tracer, Resource, FinishedSpan, RecordedSpans;
+import "src/otlp" take OtlpHttpExporter, BatchSpans, SpanExporting, Delivery, OtlpTraces;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Post;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "http/message" take Responding;
+import "http/status" take Status;
+import "http/header" take Headers, Header;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "async/atomic" take Atomic;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "json" take Json, ParsedJson;
+
+// A collector that answers from a script, one status per request, and
+// keeps the bodies and the Authorization fields it got.
+hidden object StubCollector {
+    has script is @int;
+    has bodies is Atomic<@string>;
+    has tokens is Atomic<@string>;
+
+    StubCollector(script is @int) {
+        self.script = script;
+        self.bodies = Atomic([]);
+        self.tokens = Atomic([]);
+    }
+
+    async traces(request is WebRequest) is Responding {
+        let seen = bodies.value();
+        bodies.replace(seen + [await request.text(1048576)]);
+        tokens.replace(tokens.value() + [request.header().maybe("Authorization").text() else ""]);
+        let code = script[seen.size()] else 200;
+        match code {
+            case 200: TextReply(
+                text: "{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"one bad\"}}"
+            );
+            case 503: TextReply(
+                text: "busy",
+                status: Status.service_unavailable,
+                headers: Headers(Header(name: "Retry-After", value: "0"))
+            );
+            case 429: TextReply(text: "slow down", status: Status.too_many_requests);
+            case _: TextReply(text: "no", status: Status.bad_request);
+        };
+    }
+
+    requests() is int {
+        bodies.value().size();
+    }
+
+    body(index is int) is Json {
+        ParsedJson(bodies.value()[index]).root();
+    }
+
+    token(index is int) is string {
+        tokens.value()[index];
+    }
+}
+
+hidden object Spans {
+    Spans();
+
+    // count finished spans: half of service "a", half of "b".
+    made(count is int) is @FinishedSpan {
+        let recorded = RecordedSpans();
+        let a = Tracer(resource: Resource(service: "a"), processor: recorded);
+        let b = Tracer(resource: Resource(service: "b"), processor: recorded);
+        for 0..count -> i {
+            let tracer = if i % 2 == 0: a else: b;
+            tracer.span("work " + i.string()).end();
+        }
+        recorded.finished_spans();
+    }
+}
+
+// An exporter that takes wait to answer and counts what it saw.
+hidden object SlowExporter does SpanExporting {
+    has wait is Duration;
+    has seen is Atomic<@int>;
+
+    SlowExporter(wait is Duration) {
+        self.wait = wait;
+        self.seen = Atomic([]);
+    }
+
+    async export(spans is @FinishedSpan) is Delivery {
+        seen.replace(seen.value() + [spans.size()]);
+        await SystemClock().wait(wait);
+        Delivery.delivered(0);
+    }
+
+    batches() is @int {
+        seen.value();
+    }
+}
+
+async test "retries a busy collector, then counts a partial success" {
+    let collector = StubCollector([503, 429, 200]);
+    let server = (await WebApplication(
+        WebRoutes(Post(path: "/v1/traces", endpoint: collector.traces))
+    ).server("127.0.0.1", 0)).started();
+    let exporter = OtlpHttpExporter(
+        endpoint: "http://127.0.0.1:" + server::Local::port.string() + "/v1/traces",
+        headers: Headers(Header(name: "Authorization", value: "Bearer t0ken")),
+        backoff: Duration(seconds: rat(1, 100)),
+        client: HttpClient(endpoints: LoopbackEndpoints())
+    );
+    let delivery = await exporter.export(Spans().made(4));
+    test.is(delivery, Delivery.delivered(1));
+    test.is(collector.requests(), 3);
+    test.is(collector.token(2), "Bearer t0ken");
+    let body = collector.body(2);
+    test.is(body.list("resourceSpans").size(), 2);
+    let first = body.list("resourceSpans")[0];
+    test.is(first.get("scopeSpans").at(0).get("scope").text("name"), "okkama-opentelemetry");
+    test.is(first.get("scopeSpans").at(0).list("spans").size(), 2);
+    test.is(collector.body(0).string(), body.string());
+    await server.drain(limit: Duration(seconds: 5.rat()));
+}
+
+async test "a refused batch fails at once, a silent collector after the attempts" {
+    let collector = StubCollector([400]);
+    let server = (await WebApplication(
+        WebRoutes(Post(path: "/v1/traces", endpoint: collector.traces))
+    ).server("127.0.0.1", 0)).started();
+    let base = "http://127.0.0.1:" + server::Local::port.string();
+    let refused = await OtlpHttpExporter(
+        endpoint: base + "/v1/traces",
+        client: HttpClient(endpoints: LoopbackEndpoints())
+    ).export(Spans().made(1));
+    test.is(refused, Delivery.failed("HTTP 400"));
+    test.is(collector.requests(), 1);
+    await server.drain(limit: Duration(seconds: 5.rat()));
+    let nobody = await OtlpHttpExporter(
+        endpoint: base + "/v1/traces",
+        attempts: 2,
+        backoff: Duration(seconds: rat(1, 100)),
+        timeout: Duration(seconds: 1.rat()),
+        client: HttpClient(endpoints: LoopbackEndpoints())
+    ).export(Spans().made(1));
+    match nobody {
+        case Delivery.failed(reason): test.ok(reason.ends_with(" after 2 attempts"));
+        case Delivery.delivered(_): test.fail("delivered to nobody");
+    };
+}
+
+async test "a full queue drops spans instead of waiting" {
+    let exporter = SlowExporter(Duration(seconds: 0.rat()));
+    let batch = BatchSpans(exporter: exporter, capacity: 5, batch: 2);
+    for Spans().made(8) -> span {
+        batch.finished(span);
+    }
+    test.is(batch.queued(), 5);
+    test.is(batch.dropped(), 3);
+    test.is(await batch.flush(), 5);
+    test.is(exporter.batches(), [2, 2, 1]);
+    test.is(batch.delivered(), 5);
+}
+
+async test "spans keep coming while an export waits; the excess is dropped" {
+    let exporter = SlowExporter(Duration(seconds: rat(5, 100)));
+    let batch = BatchSpans(exporter: exporter, capacity: 4, batch: 4);
+    for Spans().made(4) -> span {
+        batch.finished(span);
+    }
+    let flush is async () is int = batch.flush;
+    let flushing = spawn flush();
+    await SystemClock().wait(Duration(seconds: rat(1, 100)));
+    // The first export is under way: the queue is free again, up to 4.
+    for Spans().made(6) -> span {
+        batch.finished(span);
+    }
+    test.is(batch.queued(), 4);
+    test.is(batch.dropped(), 2);
+    test.is(await flushing, 8);
+    test.is(exporter.batches(), [4, 4]);
+}
+
+async test "shutdown exports within its limit and drops what is left" {
+    let exporter = SlowExporter(Duration(seconds: 10.rat()));
+    let batch = BatchSpans(exporter: exporter, capacity: 10, batch: 2);
+    for Spans().made(6) -> span {
+        batch.finished(span);
+    }
+    let delivered = await batch.shutdown(limit: Duration(seconds: rat(5, 100)));
+    test.is(delivered, 0);
+    test.is(batch.queued(), 0);
+    test.is(batch.dropped(), 4);
+    test.is(batch.failed(), 2);
+    for Spans().made(1) -> span {
+        batch.finished(span);
+    }
+    test.is(batch.dropped(), 5);
+}
+
+async test "run exports on its own every delay" {
+    let exporter = SlowExporter(Duration(seconds: 0.rat()));
+    let batch = BatchSpans(exporter: exporter, delay: Duration(seconds: rat(2, 100)));
+    let run is async () is void = batch.run;
+    let running = spawn run();
+    for Spans().made(3) -> span {
+        batch.finished(span);
+    }
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    test.is(batch.delivered(), 3);
+    test.is(await batch.shutdown(limit: Duration(seconds: 1.rat())), 0);
+    running.cancel();
+}
+
+test "spans of one resource share a resourceSpans entry" {
+    let json = OtlpTraces(spans: Spans().made(3)).json();
+    test.is(json.list("resourceSpans").size(), 2);
+    test.is(json.list("resourceSpans")[0].get("scopeSpans").at(0).list("spans").size(), 2);
+}

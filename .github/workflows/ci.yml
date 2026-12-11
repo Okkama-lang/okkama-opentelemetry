@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.5"
+
+jobs:
+  check:
+    name: fmt, check, lint, unit tests, README, clean Blade projects (sync/build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Checks and unit tests
+        run: scripts/check.sh
+
+  live:
+    name: Live Collector 0.166.0 + Jaeger 2.23.0 (quickstart via blade run, two services)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COLLECTOR_VERSION: "0.166.0"
+      JAEGER_VERSION: "2.23.0"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Pull the pinned images
+        run: |
+          docker pull "otel/opentelemetry-collector-contrib:$COLLECTOR_VERSION"
+          docker pull "jaegertracing/jaeger:$JAEGER_VERSION"
+      - name: Live integration
+        run: scripts/live-test.sh
