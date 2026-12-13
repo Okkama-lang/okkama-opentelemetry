@@ -64,7 +64,7 @@ Blade project against a real collector and checks that its four spans arrived as
 `OTEL_EXPORTER_OTLP_ENDPOINT`, `http://127.0.0.1:4318` unless set.
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/opentelemetry/src/trace" take Tracer, Resource, Span;
@@ -165,7 +165,7 @@ SIGTERM.
 
 ## Spans
 
-```okkama
+```typescript
 let tracer = Tracer(resource: Resource(service: "checkout", version: "1.4.0"), processor: batch);
 let span = tracer.span("charge card");              // a new trace
 span.set("payment.method", "card");                 // string, int, float or bool
@@ -196,7 +196,7 @@ is passed on. Give a `Span` (or its `SpanContext`) to the object that does the w
 one started with `spawn`; across HTTP, `TracedClient` writes `traceparent` (and `tracestate`)
 and `Traced` reads them.
 
-```okkama
+```typescript
 let steps is @Future<string> = parts.map() -> part {
     Step(span: root.child("step")).run(part);
 };
@@ -209,7 +209,7 @@ context, so the request starts a new trace. `SpanContext.traceparent()` writes o
 
 Server side, an endpoint that does `TracedEndpoint` gets its request's span:
 
-```okkama
+```typescript
 object Notes does TracedEndpoint {
     async reply(request is WebRequest, span is Span) is Responding { … }
 }
@@ -233,7 +233,7 @@ token, a cookie and a query secret and checks that none of them reaches the coll
 
 ## Export
 
-```okkama
+```typescript
 let batch = BatchSpans(exporter: OtlpHttpExporter(endpoint: "http://127.0.0.1:4318/v1/traces"));
 let run is async () is void = batch.run;
 let exporting = spawn run();
